@@ -4,13 +4,16 @@ import com.google.inject.Provides;
 import net.runelite.api.Client;
 import net.runelite.api.FontID;
 import net.runelite.api.GameState;
+import net.runelite.api.ItemContainer;
 import net.runelite.api.Player;
 import net.runelite.api.TileObject;
 import net.runelite.api.coords.LocalPoint;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GraphicsObjectCreated;
 import net.runelite.api.events.ItemContainerChanged;
+import net.runelite.api.events.MenuOptionClicked;
 import net.runelite.api.events.ScriptPostFired;
+import net.runelite.api.events.ScriptPreFired;
 import net.runelite.api.events.SoundEffectPlayed;
 import net.runelite.api.events.VarbitChanged;
 import net.runelite.api.events.WidgetClosed;
@@ -29,8 +32,10 @@ import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.events.PluginChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.plugins.PluginManager;
 import net.runelite.client.ui.overlay.OverlayManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -57,9 +62,11 @@ import static work.fking.masteringmixology.PotionComponent.MOX;
 public class MasteringMixologyPlugin extends Plugin {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(MasteringMixologyPlugin.class);
+    private static final String SIMPLIFYING_MIXOLOGY = "Simplifying Mixology";
 
     private static final int PROC_MASTERING_MIXOLOGY_BUILD_POTION_ORDERS = 7063;
     private static final int PROC_MASTERING_MIXOLOGY_BUILD_REAGENTS = 7064;
+    private static final int SCRIPT_INVENTORY_REORDER = 6013;
 
     private static final int VARBIT_POTION_ORDER_1 = VarbitID.MM_LAB_ORDER_1_TYPE;
     private static final int VARBIT_POTION_MODIFIER_1 = VarbitID.MM_LAB_ORDER_1_MODIFIER;
@@ -109,6 +116,9 @@ public class MasteringMixologyPlugin extends Plugin {
     private OverlayManager overlayManager;
 
     @Inject
+    private PluginManager pluginManager;
+
+    @Inject
     private Notifier notifier;
 
     @Inject
@@ -124,8 +134,14 @@ public class MasteringMixologyPlugin extends Plugin {
     private GoalInfoBoxOverlay goalInfoBoxOverlay;
 
     private final Map<AlchemyObject, HighlightedObject> highlightedObjects = new LinkedHashMap<>();
+    private final PotionInventory potionInventory = new PotionInventory();
     private List<PotionOrder> potionOrders = Collections.emptyList();
+    private boolean potionInventoryChanged;
+    private boolean potionOrdersChanged;
+    private boolean potionRefreshQueued;
     private boolean inLab = false;
+    private volatile boolean simplifyingMixologyActive;
+    private PotionInspection pendingPotionInspection;
 
     private PotionType alembicPotionType;
     private PotionType agitatorPotionType;
@@ -147,6 +163,14 @@ public class MasteringMixologyPlugin extends Plugin {
         return inLab;
     }
 
+    boolean isSimplifyingMixologyActive() {
+        return simplifyingMixologyActive;
+    }
+
+    PotionModifier getPotionModifierAtSlot(int slot, PotionType type) {
+        return potionInventory.getModifier(slot, type);
+    }
+
     /**
      * @return true if the player is in the labs region (the area where the minigame takes place)
      * the isInlab method only checks if they are inside the actual lab room where the UI is active
@@ -164,6 +188,7 @@ public class MasteringMixologyPlugin extends Plugin {
 
     @Override
     protected void startUp() {
+        updateSimplifyingMixologyStatus();
         overlayManager.add(overlay);
         overlayManager.add(potionOverlay);
         overlayManager.add(goalInfoBoxOverlay);
@@ -179,21 +204,41 @@ public class MasteringMixologyPlugin extends Plugin {
         overlayManager.remove(potionOverlay);
         overlayManager.remove(goalInfoBoxOverlay);
         inLab = false;
+        pendingPotionInspection = null;
+        clientThread.invoke(potionInventory::clear);
+    }
+
+    @Subscribe
+    public void onPluginChanged(PluginChanged event) {
+        if (SIMPLIFYING_MIXOLOGY.equals(event.getPlugin().getName())) {
+            updateSimplifyingMixologyStatus();
+        }
+    }
+
+    private void updateSimplifyingMixologyStatus() {
+        simplifyingMixologyActive = pluginManager.getPlugins().stream()
+                .anyMatch(plugin -> SIMPLIFYING_MIXOLOGY.equals(plugin.getName()) && pluginManager.isPluginActive(plugin));
     }
 
     @Subscribe
     public void onGameStateChanged(GameStateChanged event) {
         if (event.getGameState() == GameState.LOGIN_SCREEN || event.getGameState() == GameState.HOPPING) {
             highlightedObjects.clear();
+            potionInventory.clear();
+            potionInventoryChanged = false;
+            potionOrdersChanged = false;
+            pendingPotionInspection = null;
         }
     }
 
     @Subscribe
     public void onWidgetLoaded(WidgetLoaded event) {
-        if (event.getGroupId() != COMPONENT_POTION_ORDERS_GROUP_ID) {
-            return;
+        if (event.getGroupId() == COMPONENT_POTION_ORDERS_GROUP_ID) {
+            initialize();
+        } else if (event.getGroupId() == InterfaceID.OBJECTBOX && pendingPotionInspection != null) {
+            var inspection = pendingPotionInspection;
+            clientThread.invokeLater(() -> applyPotionInspection(inspection));
         }
-        initialize();
     }
 
     @Subscribe
@@ -204,6 +249,7 @@ public class MasteringMixologyPlugin extends Plugin {
 
         highlightedObjects.clear();
         inLab = false;
+        pendingPotionInspection = null;
     }
 
     @Subscribe
@@ -248,16 +294,74 @@ public class MasteringMixologyPlugin extends Plugin {
     }
 
     @Subscribe
+    public void onMenuOptionClicked(MenuOptionClicked event) {
+        if (!inLab || event.isConsumed() || !"Inspect".equals(event.getMenuOption())) {
+            return;
+        }
+
+        pendingPotionInspection = null;
+        if (event.getParam1() != InterfaceID.Inventory.ITEMS || event.getParam0() < 0) {
+            return;
+        }
+
+        var itemId = event.getItemId();
+        var type = PotionType.fromItemId(itemId);
+        if (type != null && itemId == type.modifiedItemId()) {
+            pendingPotionInspection = new PotionInspection(event.getParam0(), type);
+        }
+    }
+
+    private void applyPotionInspection(PotionInspection inspection) {
+        if (!inLab || pendingPotionInspection != inspection) {
+            return;
+        }
+
+        var inventory = client.getItemContainer(InventoryID.INV);
+        if (inventory == null || !inspection.matches(inventory)) {
+            pendingPotionInspection = null;
+            return;
+        }
+
+        var itemWidget = client.getWidget(InterfaceID.Objectbox.ITEM);
+        int displayedItemId = itemWidget == null ? -1 : itemWidget.getItemId();
+        if (displayedItemId > 0 && displayedItemId != inspection.type.modifiedItemId()) {
+            return;
+        }
+
+        var textWidget = client.getWidget(InterfaceID.Objectbox.TEXT);
+        var modifier = textWidget == null ? null : PotionModifier.fromInspection(textWidget.getText());
+        if (modifier == null) {
+            return;
+        }
+
+        pendingPotionInspection = null;
+        potionInventory.update(inventory.getItems(), false);
+        potionInventory.recordInspection(inspection.slot, inspection.type, modifier);
+        if (potionInventory.updateFulfillment(potionOrders)) {
+            highlightInventoryStation(inventory);
+        }
+        triggerPotionOrderUpdate();
+    }
+
+    @Subscribe
     public void onItemContainerChanged(ItemContainerChanged event) {
-        if (!inLab || !config.highlightStations() || event.getContainerId() != InventoryID.INV) {
+        if (inLab && event.getContainerId() == InventoryID.INV) {
+            if (pendingPotionInspection != null && !pendingPotionInspection.matches(event.getItemContainer())) {
+                pendingPotionInspection = null;
+            }
+            potionInventoryChanged = true;
+            queuePotionRefresh();
+        }
+    }
+
+    private void highlightInventoryStation(ItemContainer inventory) {
+        if (!config.highlightStations()) {
             return;
         }
         // Do not update the highlight if there's a potion in a station
         if (alembicPotionType != null || agitatorPotionType != null || retortPotionType != null) {
             return;
         }
-        var inventory = event.getItemContainer();
-
         // Find the first potion item and highlight its station
         for (var item : inventory.getItems()) {
             var potionType = PotionType.fromItemId(item.getId());
@@ -275,6 +379,53 @@ public class MasteringMixologyPlugin extends Plugin {
         }
     }
 
+    private void queuePotionRefresh() {
+        if (inLab && !potionRefreshQueued) {
+            potionRefreshQueued = true;
+            clientThread.invokeAtTickEnd(this::refreshPotions);
+        }
+    }
+
+    private void refreshPotions() {
+        potionRefreshQueued = false;
+        if (!inLab) {
+            return;
+        }
+
+        // client delivers the station and inventory events separately
+        boolean stationFinished = potionInventory.hasPendingFinishes();
+        if (!potionInventoryChanged && !potionOrdersChanged && !stationFinished) {
+            return;
+        }
+
+        var inventory = client.getItemContainer(InventoryID.INV);
+        if (inventory != null) {
+            potionInventory.update(inventory.getItems(), potionInventoryChanged);
+        }
+
+        if (potionOrdersChanged) {
+            potionOrdersChanged = false;
+            updatePotionOrders();
+        } else if (potionInventory.updateFulfillment(potionOrders)) {
+            triggerPotionOrderUpdate();
+        }
+
+        if (stationFinished) {
+            tryHighlightNextStation();
+        }
+        if (potionInventoryChanged && inventory != null) {
+            highlightInventoryStation(inventory);
+        }
+        potionInventoryChanged = false;
+    }
+
+    private void recordPotionFinish(PotionType type, PotionModifier modifier) {
+        if (inLab && type != null) {
+            potionInventory.recordFinish(type, modifier);
+            queuePotionRefresh();
+        }
+    }
+
     @Subscribe
     public void onVarbitChanged(VarbitChanged event) {
         var varbitId = event.getVarbitId();
@@ -287,14 +438,14 @@ public class MasteringMixologyPlugin extends Plugin {
             if (value == 0) {
                 unHighlightAllStations();
             } else {
-                clientThread.invokeAtTickEnd(this::updatePotionOrders);
+                potionOrdersChanged = true;
+                queuePotionRefresh();
             }
         } else if (varbitId == VARBIT_ALEMBIC_POTION) {
             if (value == 0) {
                 // Finished crystalising
                 unHighlightObject(AlchemyObject.ALEMBIC);
-                tryFulfillOrder(alembicPotionType, PotionModifier.CRYSTALISED);
-                tryHighlightNextStation();
+                recordPotionFinish(alembicPotionType, PotionModifier.CRYSTALISED);
                 LOGGER.debug("Finished crystalising {}", alembicPotionType);
                 alembicPotionType = null;
             } else {
@@ -305,8 +456,7 @@ public class MasteringMixologyPlugin extends Plugin {
             if (value == 0) {
                 // Finished homogenising
                 unHighlightObject(AlchemyObject.AGITATOR);
-                tryFulfillOrder(agitatorPotionType, PotionModifier.HOMOGENOUS);
-                tryHighlightNextStation();
+                recordPotionFinish(agitatorPotionType, PotionModifier.HOMOGENOUS);
                 LOGGER.debug("Finished homogenising {}", agitatorPotionType);
                 agitatorPotionType = null;
             } else {
@@ -317,8 +467,7 @@ public class MasteringMixologyPlugin extends Plugin {
             if (value == 0) {
                 // Finished concentrating
                 unHighlightObject(AlchemyObject.RETORT);
-                tryFulfillOrder(retortPotionType, PotionModifier.CONCENTRATED);
-                tryHighlightNextStation();
+                recordPotionFinish(retortPotionType, PotionModifier.CONCENTRATED);
                 LOGGER.debug("Finished concentrating {}", retortPotionType);
                 retortPotionType = null;
             } else {
@@ -434,6 +583,32 @@ public class MasteringMixologyPlugin extends Plugin {
     }
 
     @Subscribe
+    public void onScriptPreFired(ScriptPreFired event) {
+        if (!inLab || event.getScriptId() != SCRIPT_INVENTORY_REORDER || event.getScriptEvent() == null) {
+            return;
+        }
+
+        var source = event.getScriptEvent().getSource();
+        var target = event.getScriptEvent().getTarget();
+        if (!isInventorySlot(source) || !isInventorySlot(target) || source.getIndex() == target.getIndex()) {
+            return;
+        }
+
+        int sourceSlot = source.getIndex();
+        int targetSlot = target.getIndex();
+        // swap 2 potions with diff finishes but same type
+        potionInventory.swapSlots(sourceSlot, targetSlot);
+
+        if (pendingPotionInspection != null) {
+            pendingPotionInspection.followSwap(sourceSlot, targetSlot);
+        }
+    }
+
+    private static boolean isInventorySlot(Widget widget) {
+        return widget != null && widget.getId() == InterfaceID.Inventory.ITEMS && widget.getIndex() >= 0;
+    }
+
+    @Subscribe
     public void onScriptPostFired(ScriptPostFired event) {
         var scriptId = event.getScriptId();
         if (scriptId != PROC_MASTERING_MIXOLOGY_BUILD_POTION_ORDERS && scriptId != PROC_MASTERING_MIXOLOGY_BUILD_REAGENTS) {
@@ -532,6 +707,12 @@ public class MasteringMixologyPlugin extends Plugin {
 
         LOGGER.debug("initialize plugin");
         inLab = true;
+        potionInventoryChanged = false;
+        potionOrdersChanged = false;
+        var inventory = client.getItemContainer(InventoryID.INV);
+        if (inventory != null) {
+            potionInventory.update(inventory.getItems(), true);
+        }
         updatePotionOrders();
         highlightLevers();
         tryHighlightNextStation();
@@ -613,6 +794,7 @@ public class MasteringMixologyPlugin extends Plugin {
             LOGGER.debug("Sorted orders: {}", potionOrders);
         }
 
+        potionInventory.updateFulfillment(potionOrders);
         triggerPotionOrderUpdate();
     }
 
@@ -643,16 +825,6 @@ public class MasteringMixologyPlugin extends Plugin {
 
         widget.revalidate();
         LOGGER.debug("adding resin text {} at {} with color {}", amount, x, color);
-    }
-
-    private void tryFulfillOrder(PotionType potionType, PotionModifier modifier) {
-        for (var order : potionOrders) {
-            if (order.potionType() == potionType && order.potionModifier() == modifier && !order.fulfilled()) {
-                LOGGER.debug("Order {} has been fulfilled", order);
-                order.setFulfilled(true);
-                break;
-            }
-        }
     }
 
     private void tryHighlightNextStation() {
@@ -722,6 +894,29 @@ public class MasteringMixologyPlugin extends Plugin {
 
     private void recalculateGoalData() {
         goal.recalculate(config, client);
+    }
+
+    private static final class PotionInspection {
+        private int slot;
+        private final PotionType type;
+
+        private PotionInspection(int slot, PotionType type) {
+            this.slot = slot;
+            this.type = type;
+        }
+
+        private boolean matches(ItemContainer inventory) {
+            var item = inventory.getItem(slot);
+            return item != null && item.getId() == type.modifiedItemId();
+        }
+
+        private void followSwap(int sourceSlot, int targetSlot) {
+            if (slot == sourceSlot) {
+                slot = targetSlot;
+            } else if (slot == targetSlot) {
+                slot = sourceSlot;
+            }
+        }
     }
 
     public static class HighlightedObject {

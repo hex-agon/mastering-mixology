@@ -36,6 +36,11 @@ public class InventoryPotionOverlay extends WidgetItemOverlay {
         var x = bounds.x + 5;
         var y = bounds.y + 30;
 
+        if (itemId == potion.modifiedItemId() && !plugin.isSimplifyingMixologyActive()) {
+            var modifier = plugin.getPotionModifierAtSlot(widgetItem.getWidget().getIndex(), potion);
+            drawModifier(graphics2D, modifier, x, bounds.y + 10);
+        }
+
         drawRecipe(graphics2D, potion, x + 1, y + 1, Color.BLACK); // Drop shadow
 
         if (config.inventoryPotionTagType() == InventoryPotionTagType.COLORED) {
@@ -44,6 +49,15 @@ public class InventoryPotionOverlay extends WidgetItemOverlay {
         }
 
         drawRecipe(graphics2D, potion, x, y, Color.WHITE);
+    }
+
+    private void drawModifier(Graphics2D graphics2D, @Nullable PotionModifier modifier, int x, int y) {
+        var label = modifier == null ? "?" : modifier.inventoryLabel();
+        graphics2D.setFont(FontManager.getRunescapeSmallFont());
+        graphics2D.setColor(Color.BLACK);
+        graphics2D.drawString(label, x + 1, y + 1);
+        graphics2D.setColor(modifier == null ? Color.RED : Color.WHITE);
+        graphics2D.drawString(label, x, y);
     }
 
     private void drawRecipe(Graphics2D graphics2D, PotionType potion, int x, int y, @Nullable Color color) {
