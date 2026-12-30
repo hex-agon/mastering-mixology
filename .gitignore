@@ -1,6 +1,9 @@
 .gradle
 build
+/bin/
+*.class
 .idea/
+/.vscode/
 .project
 .settings/
 .classpath
